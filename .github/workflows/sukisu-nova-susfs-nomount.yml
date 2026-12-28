@@ -175,7 +175,7 @@ jobs:
           grep -q "SUSFS_IS_INODE_SUS_MAP" fs/proc/task_mmu.c
           grep -q "ksu_handle_setresuid" kernel/sys.c
           grep -q "CL_COPY_MNT_NS" fs/namespace.c
-          grep -q "susfs_set_cmdline_or_bootconfig" fs/proc/bootconfig.c
+          grep -q "susfs_spoof_cmdline_or_bootconfig" fs/proc/bootconfig.c
           echo "[+] SUSFS integration done"
 
       - name: Integrate NoMount Suite v1.4.1 engine (hookless)
