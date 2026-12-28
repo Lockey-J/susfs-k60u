@@ -1,0 +1,321 @@
+name: SukiSU Nova + SUSFS + NoMount (K60 Ultra / 5.15.78 / KMI8)
+
+# Redmi K60 Ultra (corot) MIUI 14.0.14, kernel 5.15.78-android13-8-00003-g0382289e12ab-ab10346281
+#
+# Builds a GKI 5.15.78 kernel Image from the exact kernel/common commit that
+# matches the device uname, with:
+#   - SukiSU Nova (builtin, intree)          -> SukiSU Nova manager
+#   - SUSFS (susfs4ksu gki-android13-5.15-dev, ported to 5.15.78)
+#   - NoMount Suite v1.4.1 engine (hookless, CONFIG_NOMOUNT=y, builtin)
+#
+# CONFIG_NOMOUNT=y means NoMount Suite uses the in-kernel engine: the module
+# never loads a .ko, so the static_key_enable / module_layout errors are gone.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_version:
+        description: "Optional: force KSU_VERSION (set to your SukiSU Nova manager versionCode; empty = auto)"
+        required: false
+        default: ""
+      make_release:
+        description: "Publish a GitHub Release with the artifacts"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  # kernel/common commit whose release string is 5.15.78-android13-8-00003-g0382289e12ab-...
+  KERNEL_SHA: 0382289e12abafeaef43abb218ed940d102cbba1
+  # exact uname -r of the device (vendor modules vermagic check against this)
+  EXPECTED_KVER: "5.15.78-android13-8-00003-g0382289e12ab-ab10346281"
+  LOCALVER: "-android13-8-00003-g0382289e12ab-ab10346281"
+  # SukiSU Nova, builtin branch (kernel with KSU + SUSFS Kconfig and ksu hooks)
+  SUKISU_REPO: https://github.com/SukiSU-Nova/SukiSU-Nova
+  SUKISU_COMMIT: 4bec532dd447e2852aa8932afa768255350c103a
+  # simonpunk/susfs4ksu gki-android13-5.15-dev
+  SUSFS_COMMIT: 4162d616975de3bc985045215261c2c87655ad78
+  # NoMount Suite latest release (v1.4.1)
+  NOMOUNT_REPO: https://github.com/Bouteillepleine/NoMount-Suite
+  NOMOUNT_COMMIT: f86c6f3c0dcfd3c3e4ee896abbaf95a8caef075f
+
+jobs:
+  build:
+    name: Build SukiSU Nova + SUSFS + NoMount (5.15.78, corot)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      KSU_VERSION_INPUT: ${{ inputs.ksu_version }}
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          root-reserve-mb: 8192
+          temp-reserve-mb: 2048
+          remove-dotnet: "true"
+          remove-android: "true"
+          remove-haskell: "true"
+          remove-codeql: "true"
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq repo libelf-dev flex bison bc libssl-dev dwarves zstd cpio lz4
+
+      - name: Sync GKI kernel tree (manifest)
+        run: |
+          df -h
+          cd $GITHUB_WORKSPACE
+          mkdir android-kernel && cd android-kernel
+          repo init --depth=1 --u https://android.googlesource.com/kernel/manifest -b common-android13-5.15-2023-06 --repo-rev=v2.16
+          REMOTE_BRANCH=$(git ls-remote https://android.googlesource.com/kernel/common android13-5.15-2023-06)
+          if grep -q deprecated <<< "$REMOTE_BRANCH"; then
+            echo "[+] deprecated branch, patching manifest"
+            sed -i 's/"android13-5.15-2023-06"/"deprecated\/android13-5.15-2023-06"/g' .repo/manifests/default.xml
+          fi
+          repo --trace sync -c -j$(nproc --all) --no-tags
+          df -h
+
+      - name: Pin kernel/common to the 5.15.78 commit matching the device
+        run: |
+          cd $GITHUB_WORKSPACE/android-kernel/common
+          git fetch --depth 1 https://android.googlesource.com/kernel/common "$KERNEL_SHA"
+          git checkout -f FETCH_HEAD
+          git log -1 --oneline
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile
+          grep -q '^SUBLEVEL = 78' Makefile || { echo "::error::kernel/common is not 5.15.78"; exit 1; }
+
+      - name: Fetch SukiSU Nova (builtin)
+        run: |
+          git init "$GITHUB_WORKSPACE/sukisu"
+          cd "$GITHUB_WORKSPACE/sukisu"
+          git remote add origin "$SUKISU_REPO"
+          git fetch --depth 1 origin "$SUKISU_COMMIT"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+          ls kernel/Kconfig kernel/Makefile kernel/include/uapi/supercall.h
+
+      - name: Integrate SukiSU Nova driver (builtin)
+        run: |
+          cd $GITHUB_WORKSPACE/android-kernel
+          ln -sfn "$GITHUB_WORKSPACE/sukisu/kernel" common/drivers/kernelsu
+          grep -q 'kernelsu' common/drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> common/drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' common/drivers/Kconfig || sed -i '/^endmenu$/i\source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          grep -n 'kernelsu' common/drivers/Makefile common/drivers/Kconfig
+          ls -la common/drivers/kernelsu
+
+      - name: Prepare SukiSU version / preinit
+        run: |
+          cd "$GITHUB_WORKSPACE/sukisu"
+          # Disable the preinit runner: it needs generated uapi headers that may be
+          # absent, and the SUSFS fs/exec.c hooks are disabled to match (see port script).
+          python3 - <<'PYEOF'
+          p = 'kernel/Makefile'
+          s = open(p, encoding='utf-8').read()
+          old = 'ifneq ($(wildcard $(KSU_UAPI_INC)/linux/unistd.h),)'
+          if old not in s:
+              raise SystemExit('[FAIL] preinit guard not found in SukiSU kernel/Makefile')
+          s = s.replace(old, 'ifneq (1,1)')
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
+          print('[OK] preinit runner disabled (KSU_NO_PREINIT)')
+          PYEOF
+          if [ -n "$KSU_VERSION_INPUT" ]; then
+            python3 - "$KSU_VERSION_INPUT" <<'PYEOF'
+          import re, sys
+          ver = sys.argv[1]
+          if not ver.isdigit():
+              raise SystemExit('[FAIL] ksu_version must be digits')
+          p = 'kernel/Makefile'
+          s = open(p, encoding='utf-8').read()
+          s2 = re.sub(r'(?m)^KSU_VERSION\s*:=\s*.*$', 'KSU_VERSION     := ' + ver, s)
+          if s2 == s:
+              raise SystemExit('[FAIL] KSU_VERSION line not found')
+          open(p, 'w', encoding='utf-8', newline='\n').write(s2)
+          print('[OK] KSU_VERSION forced to', ver)
+          PYEOF
+          fi
+          grep -nE '^KSU_VERSION|^VERSION_BASE|^VERSION_OFFSET' kernel/Makefile
+
+      - name: Integrate SUSFS into kernel source
+        working-directory: android-kernel/common
+        run: |
+          set -e
+          S=https://gitlab.com/simonpunk/susfs4ksu/-/raw/$SUSFS_COMMIT/kernel_patches
+          echo "[+] Fetching SUSFS (gki-android13-5.15-dev @ $SUSFS_COMMIT)"
+          curl -fsSL -o fs/susfs.c "$S/fs/susfs.c"
+          curl -fsSL -o include/linux/susfs.h "$S/include/linux/susfs.h"
+          curl -fsSL -o include/linux/susfs_def.h "$S/include/linux/susfs_def.h"
+          curl -fsSL -o /tmp/50_add_susfs.patch "$S/50_add_susfs_in_gki-android13-5.15.patch"
+          grep -q "TIF_PROC_NO_SU" include/linux/susfs_def.h
+          echo "[+] Applying SUSFS patch (rejects ported for 5.15.78)"
+          git apply --reject /tmp/50_add_susfs.patch || echo "[!] rejects expected, porting below"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/port-susfs-5.15.78.py" "$PWD"
+          find . -name '*.rej' -delete
+          echo "[+] VMA_PAD_START compat"
+          cat >> include/linux/susfs_def.h <<'EOF'
+
+          #ifndef VMA_PAD_START
+          #define VMA_PAD_START(vma) (vma)->vm_start
+          #endif
+          EOF
+          echo "[+] Verifying SUSFS integration"
+          test -f fs/susfs.c && test -f include/linux/susfs.h && test -f include/linux/susfs_def.h
+          grep -q "susfs.o" fs/Makefile
+          grep -q "susfs_is_inode_sus_path" fs/namei.c
+          grep -q "SUSFS_IS_INODE_SUS_MAP" fs/proc/task_mmu.c
+          grep -q "ksu_handle_setresuid" kernel/sys.c
+          grep -q "CL_COPY_MNT_NS" fs/namespace.c
+          grep -q "susfs_set_cmdline_or_bootconfig" fs/proc/bootconfig.c
+          echo "[+] SUSFS integration done"
+
+      - name: Integrate NoMount Suite v1.4.1 engine (hookless)
+        run: |
+          set -e
+          git init "$GITHUB_WORKSPACE/nomount"
+          cd "$GITHUB_WORKSPACE/nomount"
+          git remote add origin "$NOMOUNT_REPO"
+          git fetch --depth 1 origin "$NOMOUNT_COMMIT"
+          git checkout -q FETCH_HEAD
+          git log -1 --oneline
+          cd $GITHUB_WORKSPACE/android-kernel/common
+          patch -p1 --batch --forward < "$GITHUB_WORKSPACE/nomount/hookless/patches/nomount_kernel_integration.patch"
+          patch -p1 --batch --forward < "$GITHUB_WORKSPACE/nomount/hookless/patches/nomount_fionread_do_vfs_ioctl.patch"
+          cp "$GITHUB_WORKSPACE/nomount/hookless/src/nomount.c" fs/nomount.c
+          cp "$GITHUB_WORKSPACE/nomount/hookless/src/nomount.h" fs/nomount.h
+          grep -q "CONFIG_NOMOUNT" fs/Kconfig
+          grep -q "nomount.o" fs/Makefile
+          echo "[+] NoMount hookless integration done"
+
+      - name: Configure kernel (defconfig + localversion)
+        working-directory: android-kernel/common
+        run: |
+          set -e
+          cat >> arch/arm64/configs/gki_defconfig <<EOF
+
+          # SukiSU Nova + SUSFS + NoMount Suite
+          CONFIG_LOCALVERSION="$LOCALVER"
+          # CONFIG_LOCALVERSION_AUTO is not set
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          CONFIG_NOMOUNT=y
+          EOF
+          # Force the exact release string: no git "-dirty"/"+"/hash suffix
+          cat > scripts/setlocalversion <<'EOF'
+          #!/bin/sh
+          exit 0
+          EOF
+          chmod +x scripts/setlocalversion
+          echo "[+] Tail of gki_defconfig:"; tail -20 arch/arm64/configs/gki_defconfig
+          echo "[+] Kconfig symbols present:"
+          grep -n "config NOMOUNT\|config KSU_SUSFS$\|config KSU$" fs/Kconfig drivers/kernelsu/Kconfig
+
+      - name: Light cleanup for GKI build
+        working-directory: android-kernel
+        run: |
+          if [ -f ./common/BUILD.bazel ]; then
+            sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' ./common/BUILD.bazel
+          fi
+          rm -f common/android/abi_gki_protected_exports_* || true
+          ls common/android/abi_gki_protected_exports_* 2>/dev/null || echo "protected exports removed"
+
+      - name: Build Kernel (GKI, LTO=thin)
+        working-directory: android-kernel
+        run: |
+          set -o pipefail
+          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -80
+          echo "=== SukiSU version line ==="
+          grep -E "SukiSU-Nova version|KernelSU.*version" "$GITHUB_WORKSPACE/build.log" | head -5 || true
+
+      - name: Verify release string, config and KSU version
+        working-directory: android-kernel
+        run: |
+          set -e
+          OUTDIR=out/android13-5.15/dist
+          [ -d "$OUTDIR" ] || OUTDIR=out/dist
+          IMG="$OUTDIR/Image"
+          if [ ! -f "$IMG" ]; then gunzip -c "$OUTDIR/Image.gz" > /tmp/Image; IMG=/tmp/Image; fi
+          GOT=$(strings "$IMG" | grep -m1 -E "^Linux version " | awk '{print $3}')
+          echo "expected: $EXPECTED_KVER"
+          echo "got:      $GOT"
+          if [ "$GOT" != "$EXPECTED_KVER" ]; then
+            echo "::error::release string mismatch; vendor modules would reject this kernel"
+            exit 1
+          fi
+          CFG=$(find out -name .config | head -1)
+          echo "config: $CFG"
+          for c in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_NOMOUNT=y CONFIG_MODVERSIONS=y; do
+            grep -qx "$c" "$CFG" || { echo "::error::$c missing in $CFG"; exit 1; }
+          done
+          grep -E "^CONFIG_(KSU|KSU_SUSFS|NOMOUNT|LOCALVERSION|LTO_CLANG)" "$CFG" || true
+          cp "$CFG" "$GITHUB_WORKSPACE/kernel.config"
+          if [ -f "$OUTDIR/Image" ]; then
+            cp "$OUTDIR/Image" "$GITHUB_WORKSPACE/Image-corot-5.15.78-sukisu-nova-susfs-nomount"
+          else
+            cp "$IMG" "$GITHUB_WORKSPACE/Image-corot-5.15.78-sukisu-nova-susfs-nomount"
+          fi
+          if [ -f "$OUTDIR/Image.gz" ]; then cp "$OUTDIR/Image.gz" "$GITHUB_WORKSPACE/Image-corot-5.15.78-sukisu-nova-susfs-nomount.gz"; else gzip -c "$GITHUB_WORKSPACE/Image-corot-5.15.78-sukisu-nova-susfs-nomount" > "$GITHUB_WORKSPACE/Image-corot-5.15.78-sukisu-nova-susfs-nomount.gz"; fi
+
+      - name: Package AnyKernel3 flashable zip
+        run: |
+          set -e
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          rm -rf AnyKernel3/.git* AnyKernel3/.github AnyKernel3/README.md
+          cp ./Image-corot-5.15.78-sukisu-nova-susfs-nomount AnyKernel3/Image
+          cd AnyKernel3
+          sed -i \
+            -e 's/^kernel.string=.*/kernel.string=SukiSU Nova + SUSFS + NoMount 1.4.1 (android13-5.15.78 KMI8)/' \
+            -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
+            -e 's/^device.names=.*/device.names=corot,23078RKD5C,Redmi K60 Ultra,Xiaomi 13T Pro/' \
+            -e 's/^is_slot_device=.*/is_slot_device=1/' \
+            -e 's/^block.auto=.*/block.auto=1/' \
+            -e 's/^do.modules=.*/do.modules=0/' \
+            -e 's/^do.cleanup=.*/do.cleanup=0/' \
+            anykernel.sh
+          grep -E '^(kernel.string|do.devicecheck|device.names|is_slot_device|block.auto)=' anykernel.sh
+          zip -r9 ../AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip . -x .git*
+          cd ..
+          ls -lh Image-corot-* AnyKernel3-*.zip
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: corot-5.15.78-sukisu-nova-susfs-nomount
+          path: |
+            AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip
+            Image-corot-5.15.78-sukisu-nova-susfs-nomount
+            Image-corot-5.15.78-sukisu-nova-susfs-nomount.gz
+            kernel.config
+            build.log
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.make_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: corot-5.15.78-sukisu-susfs-nms-${{ github.run_number }}
+          name: K60 Ultra 5.15.78 SukiSU Nova + SUSFS + NoMount ${{ github.run_number }}
+          generate_release_notes: true
+          files: |
+            AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip
+            Image-corot-5.15.78-sukisu-nova-susfs-nomount.gz
+            kernel.config
