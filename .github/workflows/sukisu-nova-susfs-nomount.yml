@@ -421,7 +421,13 @@ jobs:
           old = 'extra["managerVersionCode"] = getVersionCode()'
           new = 'extra["managerVersionCode"] = (providers.gradleProperty("MANAGER_VERSION_CODE").orNull?.toIntOrNull() ?: getVersionCode())'
           assert s.count(old) == 1
-          open(p, 'w', encoding='utf-8', newline='\n').write(s.replace(old, new))
+          s = s.replace(old, new)
+          old2 = 'arrayOf("git", "describe", "--tags", "--always", "--abbrev=0")'
+          new2 = 'arrayOf("git", "describe", "--tags", "--match", "v[0-9]*", "--always", "--abbrev=0")'
+          if old2 in s:
+              s = s.replace(old2, new2)
+              print('[OK] versionName restricted to vX tags')
+          open(p, 'w', encoding='utf-8', newline='\n').write(s)
           print('[OK] managerVersionCode override enabled')
           PY
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m/' gradle.properties
@@ -466,7 +472,7 @@ jobs:
           BT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools/37.0.0"
           "$BT/apksigner" verify --verbose --print-certs "$OUT" | head -20
           "$BT/aapt2" dump badging "$OUT" | grep -E "^(package|sdkVersion|targetSdkVersion):" || true
-          "$BT/aapt2" list "$OUT" | grep -E "lib/.*/(libksud\.so|libkernelsu\.so)" | sort
+          unzip -l "$OUT" | grep -E "lib/(arm64-v8a|armeabi-v7a|x86_64)/(libksud\.so|libkernelsu\.so|libkptools\.so)" | sort || true
 
       - name: Upload manager APK
         uses: actions/upload-artifact@v4
