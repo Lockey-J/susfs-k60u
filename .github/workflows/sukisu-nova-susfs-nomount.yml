@@ -192,7 +192,7 @@ jobs:
           patch -p1 --batch --forward < "$GITHUB_WORKSPACE/nomount/hookless/patches/nomount_fionread_do_vfs_ioctl.patch"
           cp "$GITHUB_WORKSPACE/nomount/hookless/src/nomount.c" fs/nomount.c
           cp "$GITHUB_WORKSPACE/nomount/hookless/src/nomount.h" fs/nomount.h
-          grep -q "CONFIG_NOMOUNT" fs/Kconfig
+          grep -q "config NOMOUNT" fs/Kconfig
           grep -q "nomount.o" fs/Makefile
           echo "[+] NoMount hookless integration done"
 
