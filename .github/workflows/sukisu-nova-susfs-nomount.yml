@@ -285,19 +285,46 @@ jobs:
           rm -rf AnyKernel3/.git* AnyKernel3/.github AnyKernel3/README.md
           cp ./Image-corot-5.15.78-sukisu-nova-susfs-nomount AnyKernel3/Image
           cd AnyKernel3
-          sed -i \
-            -e 's/^kernel.string=.*/kernel.string=SukiSU Nova + SUSFS + NoMount 1.4.1 (android13-5.15.78 KMI8)/' \
-            -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
-            -e 's/^device.names=.*/device.names=corot,23078RKD5C,Redmi K60 Ultra,Xiaomi 13T Pro/' \
-            -e 's/^is_slot_device=.*/is_slot_device=1/' \
-            -e 's/^block.auto=.*/block.auto=1/' \
-            -e 's/^do.modules=.*/do.modules=0/' \
-            -e 's/^do.cleanup=.*/do.cleanup=0/' \
-            anykernel.sh
-          grep -E '^(kernel.string|do.devicecheck|device.names|is_slot_device|block.auto)=' anykernel.sh
+          cat > anykernel.sh <<'AKEOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=SukiSU Nova + SUSFS + NoMount 1.4.1 (corot / 5.15.78 / KMI8)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=0
+          do.cleanuponabort=0
+          device.name1=corot
+          device.name2=23078RKD5C
+          device.name3=Redmi K60 Ultra
+          device.name4=Xiaomi 13T Pro
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          AKEOF
+          bash -n anykernel.sh
+          grep -E '^(kernel.string|do.devicecheck|do.systemless|do.cleanup|device.name[1-4]|BLOCK|IS_SLOT_DEVICE)=' anykernel.sh
           zip -r9 ../AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip . -x .git*
           cd ..
           ls -lh Image-corot-* AnyKernel3-*.zip
+
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
