@@ -378,7 +378,8 @@ jobs:
           SDKMANAGER=$(command -v sdkmanager || true)
           [ -n "$SDKMANAGER" ] || SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;3.22.1"
+          "$SDKMANAGER" --install "platforms;android-37.0" "platforms;android-37.2" "build-tools;37.0.0" \
+            "ndk;29.0.14206865" "cmake;3.22.1" "cmake;3.30.5"
           ls "$ANDROID_SDK_ROOT/platforms" "$ANDROID_SDK_ROOT/build-tools" "$ANDROID_SDK_ROOT/ndk" 2>/dev/null
 
       - name: Fetch SukiSU Nova manager source (tag) + ksud binaries
@@ -424,6 +425,16 @@ jobs:
           print('[OK] managerVersionCode override enabled')
           PY
           sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m/' gradle.properties
+          # v3.0.0 pulls KPM tools from a dead raw.githubusercontent URL; point it at the live Forgejo mirror
+          python3 - <<'PY'
+          p = 'app/build.gradle.kts'
+          s = open(p, encoding='utf-8').read()
+          old = 'https://raw.githubusercontent.com/ShirkNeko/SukiSU_patch/refs/heads/main/kpm'
+          new = 'https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch/releases/download/kpm-ci'
+          assert s.count(old) == 1
+          open(p, 'w', encoding='utf-8', newline='\n').write(s.replace(old, new))
+          print('[OK] KPM tools URL patched')
+          PY
 
       - name: Build manager release APK
         working-directory: sukisu-manager/manager
