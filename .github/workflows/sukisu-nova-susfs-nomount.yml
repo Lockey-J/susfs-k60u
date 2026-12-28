@@ -49,9 +49,6 @@ jobs:
     timeout-minutes: 180
     env:
       KSU_VERSION_INPUT: ${{ inputs.ksu_version }}
-      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
-      CCACHE_NOHASHDIR: "true"
-      CCACHE_HARDLINK: "true"
 
     steps:
       - name: Maximize build space
@@ -242,7 +239,7 @@ jobs:
         working-directory: android-kernel
         run: |
           set -o pipefail
-          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -80
+          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="clang" 2>&1 | tee "$GITHUB_WORKSPACE/build.log" | tail -80
           echo "=== SukiSU version line ==="
           grep -E "SukiSU-Nova version|KernelSU.*version" "$GITHUB_WORKSPACE/build.log" | head -5 || true
 
