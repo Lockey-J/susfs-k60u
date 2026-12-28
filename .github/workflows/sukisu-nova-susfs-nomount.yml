@@ -251,9 +251,15 @@ jobs:
           [ -d "$OUTDIR" ] || OUTDIR=out/dist
           IMG="$OUTDIR/Image"
           if [ ! -f "$IMG" ]; then gunzip -c "$OUTDIR/Image.gz" > /tmp/Image; IMG=/tmp/Image; fi
-          GOT=$(strings "$IMG" | grep -m1 -E "^Linux version " | awk '{print $3}')
+          GOT=$(strings "$IMG" | grep -m1 -E "^Linux version 5\.15\.78" | sed 's/^Linux version //' | awk '{print $1}')
           echo "expected: $EXPECTED_KVER"
           echo "got:      $GOT"
+          if [ -z "$GOT" ]; then
+            echo "--- Linux version strings found in Image ---"
+            strings "$IMG" | grep -E "^Linux version " | head -20 || true
+            echo "::error::no 5.15.78 version banner found"
+            exit 1
+          fi
           if [ "$GOT" != "$EXPECTED_KVER" ]; then
             echo "::error::release string mismatch; vendor modules would reject this kernel"
             exit 1
