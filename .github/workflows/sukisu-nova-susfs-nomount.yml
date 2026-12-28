@@ -197,34 +197,34 @@ jobs:
         working-directory: android-kernel/common
         run: |
           set -e
-          cat >> arch/arm64/configs/gki_defconfig <<EOF
+          # KSU / KSU_SUSFS* default to y in the pinned SukiSU Nova Kconfig; only
+          # NoMount needs an explicit line. Do NOT disable LOCALVERSION_AUTO:
+          # CONFIG_MODULE_SCMVERSION depends on it.
+          cat >> arch/arm64/configs/gki_defconfig <<'EOF'
 
-          # SukiSU Nova + SUSFS + NoMount Suite
-          CONFIG_LOCALVERSION="$LOCALVER"
-          # CONFIG_LOCALVERSION_AUTO is not set
-          CONFIG_KSU=y
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          CONFIG_KSU_SUSFS_SUS_MAP=y
-          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
+          # NoMount Suite hookless engine
           CONFIG_NOMOUNT=y
           EOF
-          # Force the exact release string: no git "-dirty"/"+"/hash suffix
-          cat > scripts/setlocalversion <<'EOF'
+          # Exact release string expected by vendor modules (no git/dirty suffix).
+          # Android setlocalversion emits CONFIG_LOCALVERSION + scm suffix, so pin
+          # the whole local version directly.
+          cat > scripts/setlocalversion <<EOF
           #!/bin/sh
-          exit 0
+          printf '%s' '$LOCALVER'
           EOF
           chmod +x scripts/setlocalversion
-          echo "[+] Tail of gki_defconfig:"; tail -20 arch/arm64/configs/gki_defconfig
-          echo "[+] Kconfig symbols present:"
-          grep -n "config NOMOUNT\|config KSU_SUSFS$\|config KSU$" fs/Kconfig drivers/kernelsu/Kconfig
+          # gki_defconfig now intentionally differs from savedefconfig, and KSU/SUSFS
+          # add non-KMI symbols: skip GKI defconfig + KMI enforcement checks.
+          sed -i 's/^POST_DEFCONFIG_CMDS=.*/POST_DEFCONFIG_CMDS=""/' build.config.gki
+          sed -i -e 's/^KMI_ENFORCED=.*/KMI_ENFORCED=0/' \
+                 -e 's/^TRIM_NONLISTED_KMI=.*/TRIM_NONLISTED_KMI=0/' \
+                 -e 's/^KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=0/' \
+                 build.config.gki.aarch64
+          echo "[+] setlocalversion:"; cat scripts/setlocalversion
+          echo "[+] build config edits:"
+          grep -n 'POST_DEFCONFIG_CMDS' build.config.gki
+          grep -n 'KMI_ENFORCED\|TRIM_NONLISTED_KMI\|KMI_SYMBOL_LIST_STRICT_MODE' build.config.gki.aarch64
+
 
       - name: Light cleanup for GKI build
         working-directory: android-kernel
