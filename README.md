@@ -24,10 +24,18 @@ stock MIUI kernel.
 - Inputs:
   - `ksu_version` (optional): force `KSU_VERSION`; set it to your SukiSU Nova
     manager's versionCode if the manager does not recognise the kernel.
-  - `make_release`: also publish a GitHub Release with the zip.
+  - `manager_version_code` (optional, default `35200`): versionCode for the
+    bundled SukiSU Nova manager APK (kept above upstream release codes so it
+    upgrades over an installed official APK).
+  - `make_release`: also publish a GitHub Release with the zip + APK.
 - Outputs: `AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip`,
   `Image-corot-5.15.78-sukisu-nova-susfs-nomount(.gz)`, `kernel.config`,
-  `build.log`.
+  `build.log`, and `SukiSU_Nova_v3.0.0_<code>-universal-release.apk`.
+- The manager APK is built from upstream tag `v3.0.0` (UAPI v6, same as the
+  `builtin` kernel driver commit) with the official `ksud` binaries from the
+  same tag bundled as `libksud.so`, signed with the stable self-signed key in
+  `.github/keys/sukisu-manager.p12` (alias `suki`, password
+  `sukisu-nova-corot`).
 - The workflow verifies the final `uname -r` string equals
   `5.15.78-android13-8-00003-g0382289e12ab-ab10346281` (vendor modules
   vermagic must match) and that `CONFIG_KSU`, `CONFIG_KSU_SUSFS`,

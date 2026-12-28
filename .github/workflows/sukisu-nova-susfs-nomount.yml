@@ -18,6 +18,10 @@ on:
         description: "Optional: force KSU_VERSION (set to your SukiSU Nova manager versionCode; empty = auto)"
         required: false
         default: ""
+      manager_version_code:
+        description: "Manager APK versionCode override (kept above upstream releases)"
+        required: false
+        default: "35200"
       make_release:
         description: "Publish a GitHub Release with the artifacts"
         required: false
@@ -35,7 +39,10 @@ env:
   LOCALVER: "-android13-8-00003-g0382289e12ab-ab10346281"
   # SukiSU Nova, builtin branch (kernel with KSU + SUSFS Kconfig and ksu hooks)
   SUKISU_REPO: https://github.com/SukiSU-Nova/SukiSU-Nova
+  # builtin-branch commit matching tag v3.0.0 (UAPI v6), used for the kernel driver
   SUKISU_COMMIT: 4bec532dd447e2852aa8932afa768255350c103a
+  # upstream tag for the manager APK (same UAPI v6 as the kernel driver)
+  SUKISU_TAG: v3.0.0
   # simonpunk/susfs4ksu gki-android13-5.15-dev
   SUSFS_COMMIT: 4162d616975de3bc985045215261c2c87655ad78
   # NoMount Suite latest release (v1.4.1)
@@ -338,14 +345,130 @@ jobs:
             build.log
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: ${{ inputs.make_release }}
+
+  build-manager:
+    name: Build SukiSU Nova manager APK (v3.0.0, UAPI 6)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      MANAGER_VERSION_CODE: ${{ inputs.manager_version_code }}
+
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK packages
+        run: |
+          set -e
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          [ -n "$ANDROID_SDK_ROOT" ] || export ANDROID_SDK_ROOT=/usr/local/lib/android/sdk
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          SDKMANAGER=$(command -v sdkmanager || true)
+          [ -n "$SDKMANAGER" ] || SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-37.2" "build-tools;37.0.0" "ndk;30.0.16248370" "cmake;3.22.1"
+          ls "$ANDROID_SDK_ROOT/platforms" "$ANDROID_SDK_ROOT/build-tools" "$ANDROID_SDK_ROOT/ndk" 2>/dev/null
+
+      - name: Fetch SukiSU Nova manager source (tag) + ksud binaries
+        run: |
+          set -e
+          git clone --branch "$SUKISU_TAG" --single-branch "$SUKISU_REPO.git" sukisu-manager
+          cd sukisu-manager
+          echo "manager commit: $(git rev-parse HEAD)"
+          echo "commit count: $(git rev-list --count HEAD)"
+          echo "describe: $(git describe --tags --match 'v[0-9]*' --always)"
+          J=manager/app/src/main/jniLibs
+          mkdir -p "$J/arm64-v8a" "$J/armeabi-v7a" "$J/x86_64" "$J/riscv64"
+          BASE="https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/$SUKISU_TAG"
+          curl -fsSL "$BASE/ksud-aarch64-linux-android" -o "$J/arm64-v8a/libksud.so"
+          curl -fsSL "$BASE/ksud-armv7-linux-androideabi" -o "$J/armeabi-v7a/libksud.so"
+          curl -fsSL "$BASE/ksud-x86_64-linux-android" -o "$J/x86_64/libksud.so"
+          curl -fsSL "$BASE/ksud-riscv64-linux-android" -o "$J/riscv64/libksud.so"
+          ls -l "$J"/*/libksud.so
+
+      - name: Configure signing + version code
+        run: |
+          set -e
+          cd sukisu-manager/manager
+          keytool -importkeystore -noprompt \
+            -srckeystore "$GITHUB_WORKSPACE/.github/keys/sukisu-manager.p12" -srcstoretype PKCS12 \
+            -srcstorepass sukisu-nova-corot -srcalias suki \
+            -destkeystore manager.jks -deststoretype JKS \
+            -deststorepass sukisu-nova-corot -destkeypass sukisu-nova-corot -destalias suki
+          {
+            echo ""
+            echo "KEYSTORE_FILE=manager.jks"
+            echo "KEYSTORE_PASSWORD=sukisu-nova-corot"
+            echo "KEY_ALIAS=suki"
+            echo "KEY_PASSWORD=sukisu-nova-corot"
+          } >> gradle.properties
+          python3 - <<'PY'
+          p = 'build.gradle.kts'
+          s = open(p, encoding='utf-8').read()
+          old = 'extra["managerVersionCode"] = getVersionCode()'
+          new = 'extra["managerVersionCode"] = (providers.gradleProperty("MANAGER_VERSION_CODE").orNull?.toIntOrNull() ?: getVersionCode())'
+          assert s.count(old) == 1
+          open(p, 'w', encoding='utf-8', newline='\n').write(s.replace(old, new))
+          print('[OK] managerVersionCode override enabled')
+          PY
+          sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m/' gradle.properties
+
+      - name: Build manager release APK
+        working-directory: sukisu-manager/manager
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon --stacktrace assembleRelease -PMANAGER_VERSION_CODE="$MANAGER_VERSION_CODE" 2>&1 \
+            | tee "$GITHUB_WORKSPACE/manager-build.log" | tail -80
+
+      - name: Collect + verify APK
+        run: |
+          set -e
+          APK=$(find sukisu-manager/manager/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -1)
+          test -n "$APK"
+          OUT="SukiSU_Nova_${SUKISU_TAG}_${MANAGER_VERSION_CODE}-universal-release.apk"
+          cp "$APK" "$OUT"
+          ls -lh "$OUT"
+          BT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools/37.0.0"
+          "$BT/apksigner" verify --verbose --print-certs "$OUT" | head -20
+          "$BT/aapt2" dump badging "$OUT" | grep -E "^(package|sdkVersion|targetSdkVersion):" || true
+          "$BT/aapt2" list "$OUT" | grep -E "lib/.*/(libksud\.so|libkernelsu\.so)" | sort
+
+      - name: Upload manager APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sukisu-nova-manager-apk
+          path: |
+            SukiSU_Nova_*-universal-release.apk
+            manager-build.log
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, build-manager]
+    if: ${{ inputs.make_release }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List release files
+        run: ls -lh dist
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: corot-5.15.78-sukisu-susfs-nms-${{ github.run_number }}
           name: K60 Ultra 5.15.78 SukiSU Nova + SUSFS + NoMount ${{ github.run_number }}
           generate_release_notes: true
           files: |
-            AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip
-            Image-corot-5.15.78-sukisu-nova-susfs-nomount.gz
-            kernel.config
+            dist/AnyKernel3-corot-5.15.78-sukisu-nova-susfs-nomount.zip
+            dist/Image-corot-5.15.78-sukisu-nova-susfs-nomount.gz
+            dist/kernel.config
+            dist/SukiSU_Nova_*-universal-release.apk
