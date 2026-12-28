@@ -22,6 +22,11 @@ on:
         description: "Manager APK versionCode override (kept above upstream releases)"
         required: false
         default: "35200"
+      skip_kernel:
+        description: "Skip the kernel job (manager APK only)"
+        required: false
+        default: false
+        type: boolean
       make_release:
         description: "Publish a GitHub Release with the artifacts"
         required: false
@@ -52,6 +57,7 @@ env:
 jobs:
   build:
     name: Build SukiSU Nova + SUSFS + NoMount (5.15.78, corot)
+    if: ${{ !inputs.skip_kernel }}
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     env:
@@ -422,9 +428,21 @@ jobs:
       - name: Build manager release APK
         working-directory: sukisu-manager/manager
         run: |
-          set -o pipefail
-          ./gradlew --no-daemon --stacktrace assembleRelease -PMANAGER_VERSION_CODE="$MANAGER_VERSION_CODE" 2>&1 \
-            | tee "$GITHUB_WORKSPACE/manager-build.log" | tail -80
+          ./gradlew --no-daemon --stacktrace assembleRelease -PMANAGER_VERSION_CODE="$MANAGER_VERSION_CODE" \
+            > "$GITHUB_WORKSPACE/manager-build.log" 2>&1 || {
+              echo "=== gradle failure ==="
+              grep -n "What went wrong" -A 40 "$GITHUB_WORKSPACE/manager-build.log" || true
+              tail -120 "$GITHUB_WORKSPACE/manager-build.log"
+              exit 1
+            }
+          tail -30 "$GITHUB_WORKSPACE/manager-build.log"
+
+      - name: Upload manager build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: manager-build-log
+          path: manager-build.log
 
       - name: Collect + verify APK
         run: |
@@ -451,7 +469,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build, build-manager]
-    if: ${{ inputs.make_release }}
+    if: ${{ inputs.make_release && !inputs.skip_kernel }}
     runs-on: ubuntu-22.04
     steps:
       - name: Download all artifacts
